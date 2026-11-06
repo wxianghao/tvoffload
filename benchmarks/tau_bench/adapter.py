@@ -1,0 +1,169 @@
+import asyncio
+import json
+import os
+import tempfile
+import uuid
+from contextlib import suppress
+
+from tau_bench.envs.base import Env
+from tau_bench.types import Action, EnvInfo, EnvResetResponse, EnvResponse
+from tvclient import Sandbox, ToolCall, TvcacheToolExecutor
+
+from tvoffload import OffloadExecutor
+
+SNAPSHOT_DIR = os.getenv(
+    "TVOFFLOAD_TAU_SNAPSHOT_DIR",
+    os.path.join(tempfile.gettempdir(), "tvoffload-tau-snapshots"),
+)
+READ_ONLY_PREFIXES = ("get_", "find_", "list_", "search_")
+READ_ONLY_TOOLS = {"calculate", "think", "transfer_to_human_agents"}
+
+FETCH_TOOL_NAME = "fetch"
+FETCH_TOOL_INFO = {
+    "type": "function",
+    "function": {
+        "name": FETCH_TOOL_NAME,
+        "description": "Read lines of a tool output that was offloaded as a tvoffload ref.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "The ref in a tvoffload response, such as 'out-1'.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "The first line to read, counted from 0.",
+                },
+                "num_lines": {
+                    "type": "integer",
+                    "description": "The number of lines to read.",
+                },
+            },
+            "required": ["ref", "start_line", "num_lines"],
+        },
+    },
+}
+
+
+class TauToolCall(ToolCall):
+    def __init__(self, name: str, kwargs: dict):
+        self.name = name
+        self.kwargs = kwargs
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "kwargs": self.kwargs}
+
+    def will_mutate_state(self) -> bool:
+        return not (
+            self.name in READ_ONLY_TOOLS or self.name.startswith(READ_ONLY_PREFIXES)
+        )
+
+
+class TauSandbox(Sandbox):
+    """tau-bench database as a sandbox, snapshots are json files on disk"""
+
+    env: Env
+
+    def __init__(self, task_name: str, env_id: str | None = None):
+        super().__init__(task_name, env_id)
+        self.data = None
+
+    async def start(self) -> None:
+        if self.env_id is None:
+            self.data = self.env.data_load_func()
+        else:
+            with open(snapshot_path(self.env_id)) as f:
+                self.data = json.load(f)
+        self.env_id = f"live-{uuid.uuid4().hex}"
+
+    async def fork(self) -> TauSandbox:
+        snapshot_id = uuid.uuid4().hex
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+        with open(snapshot_path(snapshot_id), "w") as f:
+            json.dump(self.data, f)
+        return type(self)(self.task_name, snapshot_id)
+
+    async def execute(self, tool_call: TauToolCall) -> str:
+        # Same error handling as Env.step
+        try:
+            tool = self.env.tools_map[tool_call.name]
+            return tool.invoke(data=self.data, **tool_call.kwargs)
+        except Exception as e:
+            return f"Error: {e}"
+
+    async def stop(self) -> None:
+        self.data = None
+        with suppress(FileNotFoundError):
+            os.remove(snapshot_path(self.env_id))
+
+
+class OffloadEnv:
+    """Wrap a tau-bench Env so that tool outputs go through tvoffload.
+
+    Tool calls still run on the local Env, which keeps env.data and the reward
+    logic unchanged; only the observation is replaced.
+    """
+
+    def __init__(self, env: Env, name: str, host: str, port: int):
+        self.env = env
+        self.name = name
+        self.host = host
+        self.port = port
+        self.tools_info = env.tools_info + [FETCH_TOOL_INFO]
+        self.sandbox_class = type("TauSandbox", (TauSandbox,), {"env": env})
+        self.loop = asyncio.new_event_loop()
+        self.executor: TvcacheToolExecutor | None = None
+        self.offload: OffloadExecutor | None = None
+        self.history: list[TauToolCall] = []
+
+    def __getattr__(self, name: str):
+        return getattr(self.env, name)
+
+    def reset(self, task_index: int | None = None) -> EnvResetResponse:
+        response = self.env.reset(task_index)
+        if self.executor is not None:
+            self.loop.run_until_complete(self.executor.close())
+        self.executor = TvcacheToolExecutor(
+            self.sandbox_class,
+            TauToolCall,
+            f"tau-{self.name}-{self.env.task_index}",
+            self.host,
+            self.port,
+        )
+        self.loop.run_until_complete(self.executor.client.connect())
+        self.offload = OffloadExecutor(self.executor)
+        self.history = []
+        return response
+
+    def step(self, action: Action) -> EnvResponse:
+        if action.name == FETCH_TOOL_NAME:
+            return EnvResponse(
+                observation=self.fetch(action.kwargs),
+                reward=0,
+                done=False,
+                info=EnvInfo(task=self.env.task, source=action.name),
+            )
+        response = self.env.step(action)
+        if action.name in self.env.tools_map:
+            self.history.append(TauToolCall(action.name, action.kwargs))
+            response.observation = self.loop.run_until_complete(
+                self.offload.run_tool(self.history)
+            )
+        return response
+
+    def fetch(self, kwargs: dict) -> str:
+        try:
+            return self.loop.run_until_complete(self.offload.fetch(**kwargs))
+        except TypeError as e:
+            return f"Error: {e}"
+
+    def close(self) -> None:
+        if self.executor is not None:
+            self.loop.run_until_complete(self.executor.close())
+            self.executor = None
+        self.loop.close()
+
+
+def snapshot_path(snapshot_id: str) -> str:
+    return os.path.join(SNAPSHOT_DIR, f"{snapshot_id}.json")

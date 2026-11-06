@@ -16,3 +16,9 @@ build-backend = "uv_build"
 
 [tool.uv.sources]
 tvclient = { git = "https://github.com/abhivijay96/tvclient.git" }
+
+[dependency-groups]
+bench = [
+    "tau-bench @ git+https://github.com/sierra-research/tau-bench.git@59a200c6d575d595120f1cb70fea53cef0632f6b",
+    "litellm[mcp]",
+]

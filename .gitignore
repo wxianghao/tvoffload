@@ -9,3 +9,9 @@ wheels/
 # Virtual environments
 .venv
 uv.lock
+
+# Local clone for reading only, installed via the bench group
+tau-bench/
+
+# tau-bench run results
+benchmarks/tau_bench/results/
