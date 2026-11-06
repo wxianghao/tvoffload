@@ -69,6 +69,14 @@ FETCH_JSON_TOOL_INFO = {
     },
 }
 FETCH_TOOLS = {"fetch", "fetch_json"}
+TOOL_FIELDS = (
+    "tool_calls",
+    "offloaded",
+    "fetch_calls",
+    "raw_chars",
+    "returned_chars",
+    "fetch_chars",
+)
 
 
 class TauToolCall(ToolCall):
@@ -123,7 +131,40 @@ class TauSandbox(Sandbox):
             os.remove(snapshot_path(self.env_id))
 
 
-class OffloadEnv:
+class TrackedEnv:
+    """Pass a tau-bench Env through and count its tool calls and output sizes.
+
+    A wrapper instead of a patched env.step, since calculate_reward replays the
+    ground truth actions through env.step.
+    """
+
+    def __init__(self, env: Env):
+        self.env = env
+        self.tools_info = env.tools_info
+        self.stats = dict.fromkeys(TOOL_FIELDS, 0)
+
+    def __getattr__(self, name: str):
+        return getattr(self.env, name)
+
+    def reset(self, task_index: int | None = None) -> EnvResetResponse:
+        self.stats = dict.fromkeys(TOOL_FIELDS, 0)
+        return self.env.reset(task_index)
+
+    def step(self, action: Action) -> EnvResponse:
+        response = self.env.step(action)
+        if action.name in self.env.tools_map:
+            self.stats["tool_calls"] += 1
+            self.stats["raw_chars"] += len(response.observation)
+            response.observation = self.observe(action, response.observation)
+            self.stats["returned_chars"] += len(response.observation)
+        return response
+
+    def observe(self, action: Action, output: str) -> str:
+        """Observation the model sees for a tool call that env.step ran"""
+        return output
+
+
+class OffloadEnv(TrackedEnv):
     """Wrap a tau-bench Env so that tool outputs go through tvoffload.
 
     Tool calls still run on the local Env, which keeps env.data and the reward
@@ -131,7 +172,7 @@ class OffloadEnv:
     """
 
     def __init__(self, env: Env, name: str, host: str, port: int):
-        self.env = env
+        super().__init__(env)
         self.name = name
         self.host = host
         self.port = port
@@ -142,11 +183,8 @@ class OffloadEnv:
         self.offload: OffloadExecutor | None = None
         self.history: list[TauToolCall] = []
 
-    def __getattr__(self, name: str):
-        return getattr(self.env, name)
-
     def reset(self, task_index: int | None = None) -> EnvResetResponse:
-        response = self.env.reset(task_index)
+        response = super().reset(task_index)
         if self.executor is not None:
             self.loop.run_until_complete(self.executor.close())
         self.executor = TvcacheToolExecutor(
@@ -162,20 +200,24 @@ class OffloadEnv:
         return response
 
     def step(self, action: Action) -> EnvResponse:
-        if action.name in FETCH_TOOLS:
-            return EnvResponse(
-                observation=self.fetch(action.name, action.kwargs),
-                reward=0,
-                done=False,
-                info=EnvInfo(task=self.env.task, source=action.name),
-            )
-        response = self.env.step(action)
-        if action.name in self.env.tools_map:
-            self.history.append(TauToolCall(action.name, action.kwargs))
-            response.observation = self.loop.run_until_complete(
-                self.offload.run_tool(self.history)
-            )
-        return response
+        if action.name not in FETCH_TOOLS:
+            return super().step(action)
+        observation = self.fetch(action.name, action.kwargs)
+        self.stats["fetch_calls"] += 1
+        self.stats["fetch_chars"] += len(observation)
+        return EnvResponse(
+            observation=observation,
+            reward=0,
+            done=False,
+            info=EnvInfo(task=self.env.task, source=action.name),
+        )
+
+    def observe(self, action: Action, output: str) -> str:
+        self.history.append(TauToolCall(action.name, action.kwargs))
+        refs = len(self.offload.refs)
+        observation = self.loop.run_until_complete(self.offload.run_tool(self.history))
+        self.stats["offloaded"] += len(self.offload.refs) - refs
+        return observation
 
     def fetch(self, name: str, kwargs: dict) -> str:
         try:

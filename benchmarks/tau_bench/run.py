@@ -5,7 +5,7 @@ from tau_bench.envs import get_env
 from tau_bench.types import RunConfig
 
 import usage
-from adapter import OffloadEnv
+from adapter import OffloadEnv, TrackedEnv
 
 
 def parse_args() -> argparse.Namespace:
@@ -41,7 +41,7 @@ def main() -> None:
         env = get_env(env_name, **kwargs)
         # Baseline is the original tau-bench env, no tvcache or tvoffload
         if args.mode == "baseline":
-            return env
+            return TrackedEnv(env)
         env = OffloadEnv(
             env,
             f"{env_name}-{kwargs['task_split']}",

@@ -26,7 +26,10 @@ local = threading.local()
 
 
 def reset() -> None:
-    local.usage = {role: dict.fromkeys(FIELDS, 0) for role in ("agent", "user")}
+    local.usage = {
+        role: {**dict.fromkeys(FIELDS, 0), "max_prompt_tokens": 0}
+        for role in ("agent", "user")
+    }
 
 
 def current() -> dict:
@@ -42,6 +45,7 @@ def record(role: str, res) -> None:
     completion_details = usage.completion_tokens_details
     counts["calls"] += 1
     counts["prompt_tokens"] += usage.prompt_tokens or 0
+    counts["max_prompt_tokens"] = max(counts["max_prompt_tokens"], usage.prompt_tokens or 0)
     counts["cached_tokens"] += (prompt_details and prompt_details.cached_tokens) or 0
     counts["completion_tokens"] += usage.completion_tokens or 0
     counts["reasoning_tokens"] += (
@@ -66,33 +70,56 @@ def install() -> None:
 
 
 def tracked_agent(agent):
-    """Attach the usage of each task to its result info"""
+    """Attach the token usage and tool stats of each task to its result info"""
     solve = agent.solve
 
-    def wrapper(*args, **kwargs):
-        res = solve(*args, **kwargs)
+    def wrapper(env, *args, **kwargs):
+        res = solve(env, *args, **kwargs)
         res.info["usage"] = current()
+        res.info["tools"] = dict(env.stats)
         return res
 
     agent.solve = wrapper
     return agent
 
 
+def ratio(a: float, b: float) -> float:
+    return a / b if b else 0.0
+
+
 def display_usage(results: list[EnvRunResult]) -> None:
-    runs = [r.info["usage"] for r in results if "usage" in r.info]
-    print(f"📊 Token usage ({len(runs)} of {len(results)} runs recorded)")
+    runs = [r.info for r in results if "usage" in r.info]
+    print(f"📊 Usage ({len(runs)} of {len(results)} runs recorded)")
     if not runs:
         return
+    n = len(runs)
     for role in ("agent", "user"):
-        total = {field: sum(run[role][field] for run in runs) for field in FIELDS}
+        total = {field: sum(run["usage"][role][field] for run in runs) for field in FIELDS}
+        uncached = total["prompt_tokens"] - total["cached_tokens"]
+        peaks = [run["usage"][role]["max_prompt_tokens"] for run in runs]
         print(
             f"  {role}: calls={total['calls']}"
-            f" prompt={total['prompt_tokens']} (cached={total['cached_tokens']})"
+            f" prompt={total['prompt_tokens']} (cached={total['cached_tokens']} uncached={uncached})"
             f" completion={total['completion_tokens']} (reasoning={total['reasoning_tokens']})"
             f" cost=${total['cost']:.4f}"
         )
         print(
-            f"    avg per run: prompt={total['prompt_tokens'] / len(runs):.0f}"
-            f" completion={total['completion_tokens'] / len(runs):.0f}"
-            f" cost=${total['cost'] / len(runs):.4f}"
+            f"    avg per run: calls={total['calls'] / n:.1f}"
+            f" prompt={total['prompt_tokens'] / n:.0f} uncached={uncached / n:.0f}"
+            f" completion={total['completion_tokens'] / n:.0f} cost=${total['cost'] / n:.4f}"
         )
+        print(f"    max prompt per call: avg over runs={sum(peaks) / n:.0f} max={max(peaks)}")
+
+    tools = {field: sum(run["tools"][field] for run in runs) for field in runs[0]["tools"]}
+    raw = tools["raw_chars"]
+    print(
+        f"  tools: calls={tools['tool_calls']}"
+        f" offloaded={tools['offloaded']} ({ratio(tools['offloaded'], tools['tool_calls']):.0%})"
+        f" fetch_calls={tools['fetch_calls']}"
+        f" ({ratio(tools['fetch_calls'], tools['offloaded']):.2f} per offload)"
+    )
+    print(
+        f"    chars: raw={raw} returned={tools['returned_chars']} fetched={tools['fetch_chars']}"
+        f" compression={ratio(tools['returned_chars'], raw):.2f}"
+        f" with fetch={ratio(tools['returned_chars'] + tools['fetch_chars'], raw):.2f}"
+    )
