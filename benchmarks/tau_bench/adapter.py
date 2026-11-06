@@ -18,12 +18,11 @@ SNAPSHOT_DIR = os.getenv(
 READ_ONLY_PREFIXES = ("get_", "find_", "list_", "search_")
 READ_ONLY_TOOLS = {"calculate", "think", "transfer_to_human_agents"}
 
-FETCH_TOOL_NAME = "fetch"
 FETCH_TOOL_INFO = {
     "type": "function",
     "function": {
-        "name": FETCH_TOOL_NAME,
-        "description": "Read lines of a tool output that was offloaded as a tvoffload ref.",
+        "name": "fetch",
+        "description": "Read lines of a text tool output that was offloaded as a tvoffload ref.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -44,6 +43,32 @@ FETCH_TOOL_INFO = {
         },
     },
 }
+FETCH_JSON_TOOL_INFO = {
+    "type": "function",
+    "function": {
+        "name": "fetch_json",
+        "description": "Read part of a JSON tool output that was offloaded as a tvoffload ref.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "The ref in a tvoffload response, such as 'out-1'.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "JSON pointer of the part to read, such as '/variants/0'. Empty for the whole output.",
+                },
+                "start": {
+                    "type": "integer",
+                    "description": "Skip this many items, keys or chars of the part, as given by a <...> marker.",
+                },
+            },
+            "required": ["ref", "path"],
+        },
+    },
+}
+FETCH_TOOLS = {"fetch", "fetch_json"}
 
 
 class TauToolCall(ToolCall):
@@ -110,7 +135,7 @@ class OffloadEnv:
         self.name = name
         self.host = host
         self.port = port
-        self.tools_info = env.tools_info + [FETCH_TOOL_INFO]
+        self.tools_info = env.tools_info + [FETCH_TOOL_INFO, FETCH_JSON_TOOL_INFO]
         self.sandbox_class = type("TauSandbox", (TauSandbox,), {"env": env})
         self.loop = asyncio.new_event_loop()
         self.executor: TvcacheToolExecutor | None = None
@@ -137,9 +162,9 @@ class OffloadEnv:
         return response
 
     def step(self, action: Action) -> EnvResponse:
-        if action.name == FETCH_TOOL_NAME:
+        if action.name in FETCH_TOOLS:
             return EnvResponse(
-                observation=self.fetch(action.kwargs),
+                observation=self.fetch(action.name, action.kwargs),
                 reward=0,
                 done=False,
                 info=EnvInfo(task=self.env.task, source=action.name),
@@ -152,9 +177,9 @@ class OffloadEnv:
             )
         return response
 
-    def fetch(self, kwargs: dict) -> str:
+    def fetch(self, name: str, kwargs: dict) -> str:
         try:
-            return self.loop.run_until_complete(self.offload.fetch(**kwargs))
+            return self.loop.run_until_complete(getattr(self.offload, name)(**kwargs))
         except TypeError as e:
             return f"Error: {e}"
 
