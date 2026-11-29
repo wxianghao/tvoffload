@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 from collections import OrderedDict
 from itertools import islice
 
@@ -16,16 +17,48 @@ EXCERPT_CHARS = int(os.getenv("TVOFFLOAD_EXCERPT_CHARS", "2000"))
 MAX_FETCH_LINES = int(os.getenv("TVOFFLOAD_MAX_FETCH_LINES", "2000"))
 MAX_FETCH_CHARS = int(os.getenv("TVOFFLOAD_MAX_FETCH_CHARS", "8000"))
 SAMPLE_ITEMS = int(os.getenv("TVOFFLOAD_SAMPLE_ITEMS", "3"))
+MAX_GREP_MATCHES = int(os.getenv("TVOFFLOAD_MAX_GREP_MATCHES", "50"))
+TEXT_STRATEGY = os.getenv("TVOFFLOAD_TEXT_STRATEGY", "head_tail")
+JSON_STRATEGY = os.getenv("TVOFFLOAD_JSON_STRATEGY", "skeleton")
+OUTLINE_PATTERN = re.compile(
+    os.getenv(
+        "TVOFFLOAD_OUTLINE_PATTERN",
+        # Definitions, also behind a `cat -n` / `nl` line number
+        r"^\s*(?:\d+[\s:|-]+)?(?:export\s+|pub\s+)?(?:async\s+)?"
+        r"(?:def|class|function|func|fn|interface|struct|enum|impl|trait)\b",
+    )
+)
+ERROR_PATTERN = re.compile(
+    os.getenv(
+        "TVOFFLOAD_ERROR_PATTERN",
+        r"(?i)\b(?:error|exception|traceback|fail(?:ed|ure)?|fatal|panic|warn(?:ing)?|"
+        r"assert(?:ion)?)\b|^E\s",
+    )
+)
 # A JSON object shows all keys only when each can get min(its size, MIN_SHARE)
 MIN_SHARE = 200
 # Values shorter than a <...> marker are always shown in full
 MARKER_CHARS = 80
+# Chars of a JSON value shown in a grep match
+GREP_VALUE_CHARS = 200
+# Text excerpt layout
+OUTLINE_HEAD_LINES = 3
+SUMMARY_LINES = 5
+ERROR_CONTEXT = 2
+# About the JSON size of starting a new segment
+SEGMENT_CHARS = 50
 
 ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
-TEXT_COMMENT = "Use `fetch(ref, start_line, num_lines)` to get more content"
+TEXT_COMMENT = (
+    "Use `fetch(ref, start_line, num_lines)` to read lines, `grep(ref, pattern, start)` "
+    "to search them by regex, or `excerpt(ref, strategy, max_lines, max_chars)` for another "
+    "excerpt or a larger budget"
+)
 JSON_COMMENT = (
-    "Parts shown as <...> are omitted. Use `fetch_json(ref, path, start)` to read them; "
-    "path is a JSON pointer such as /items/0, start skips items, keys or chars"
+    "Parts shown as <...> are omitted. Use `fetch_json(ref, path, start)` to read them, "
+    "path is a JSON pointer such as /items/0 and start skips items, keys or chars; "
+    "`grep(ref, pattern, start)` to search keys and values by regex; "
+    "or `excerpt(ref, strategy, max_lines, max_chars)` for another excerpt or a larger budget"
 )
 
 if EXCERPT_LINES >= OFFLOAD_THRESHOLD_LINES:
@@ -137,7 +170,9 @@ def plan_shares(entries: list[tuple], room: int, is_dict: bool) -> list[int]:
     if len(shares) >= count:
         return shares
     child_room = room - sum(overhead[:count])
-    return water_fill([json_size(item, child_room) for _, item in entries[:count]], child_room)
+    return water_fill(
+        [json_size(item, child_room) for _, item in entries[:count]], child_room
+    )
 
 
 def render(value, budget: int, path: str, start: int = 0):
@@ -153,18 +188,24 @@ def render(value, budget: int, path: str, start: int = 0):
         if json_size(text, limit) <= limit:
             return text
         # Marker of the longest possible cut, so the real one always fits
-        reserve = len(to_json(f"<+{len(text)} chars at path '{path}' from start={len(value)}>"))
+        reserve = len(
+            to_json(f"<+{len(text)} chars at path '{path}' from start={len(value)}>")
+        )
         keep = max(budget - reserve, 0)
         while keep and (excess := len(to_json(text[:keep])) + reserve - 2 - budget) > 0:
             keep = max(keep - excess, 0)
         rest = len(text) - keep
-        return text[:keep] + f"<+{rest} chars at path '{path}' from start={start + keep}>"
+        return (
+            text[:keep] + f"<+{rest} chars at path '{path}' from start={start + keep}>"
+        )
 
     is_dict = isinstance(value, dict)
     kind = "keys" if is_dict else "items"
     entries = list(islice(value.items() if is_dict else enumerate(value), start, None))
     longest = f"<+{len(entries)} more {kind} at path '{path}' from start={len(value)}>"
-    room = budget - 2 - len(to_json(longest)) - (len(to_json("…")) + 2 if is_dict else 1)
+    room = (
+        budget - 2 - len(to_json(longest)) - (len(to_json("…")) + 2 if is_dict else 1)
+    )
     if room < MARKER_CHARS:
         return f"<{len(value)} {kind} at path '{path}'>"
 
@@ -186,16 +227,153 @@ def render(value, budget: int, path: str, start: int = 0):
     return view
 
 
-def take_excerpt(lines: list[str]) -> list[str]:
-    """First lines of the output, bounded by EXCERPT_LINES and EXCERPT_CHARS"""
-    excerpt = []
-    size = 0
-    for line in lines[:EXCERPT_LINES]:
-        if excerpt and size + len(line) > EXCERPT_CHARS:
+def pick(
+    lines: list[str],
+    candidates,
+    max_lines: int,
+    max_chars: int,
+    picked: set[int] | None = None,
+) -> set[int]:
+    """Indices of candidates in priority order within max_lines and max_chars.
+
+    Each call adds at least one line, so head_tail always shows both ends.
+    """
+    picked = set() if picked is None else picked
+    size = sum(len(lines[i]) for i in picked)
+    added = 0
+    for i in candidates:
+        if i in picked:
+            continue
+        if added and len(picked) >= max_lines:
             break
-        excerpt.append(line)
-        size += len(line)
-    return excerpt
+        cost = len(lines[i]) + (
+            0 if i - 1 in picked or i + 1 in picked else SEGMENT_CHARS
+        )
+        if added and size + cost > max_chars:
+            break
+        picked.add(i)
+        size += cost
+        added += 1
+    return picked
+
+
+def to_segments(lines: list[str], picked: set[int]) -> list[dict]:
+    """Group picked lines into runs of consecutive lines"""
+    segments = []
+    for i in sorted(picked):
+        if segments and segments[-1]["line_end"] == i:
+            segments[-1]["line_end"] = i + 1
+        else:
+            segments.append({"line_start": i, "line_end": i + 1})
+    for s in segments:
+        s["content"] = "".join(lines[s["line_start"] : s["line_end"]])
+    return segments
+
+
+def excerpt_head(lines: list[str], max_lines: int, max_chars: int) -> dict:
+    picked = pick(lines, range(len(lines)), max_lines, max_chars)
+    return {"segments": to_segments(lines, picked)}
+
+
+def excerpt_tail(lines: list[str], max_lines: int, max_chars: int) -> dict:
+    picked = pick(lines, range(len(lines) - 1, -1, -1), max_lines, max_chars)
+    return {"segments": to_segments(lines, picked)}
+
+
+def excerpt_head_tail(lines: list[str], max_lines: int, max_chars: int) -> dict:
+    """Head and tail sharing the budget, e.g. a command's banner and its final errors"""
+    picked = pick(lines, range(len(lines)), max(max_lines // 2, 1), max_chars // 2)
+    picked = pick(lines, range(len(lines) - 1, -1, -1), max_lines, max_chars, picked)
+    return {"segments": to_segments(lines, picked)}
+
+
+def excerpt_outline(lines: list[str], max_lines: int, max_chars: int) -> dict:
+    """First lines, then definitions, a map of where to fetch in code"""
+    matched = [i for i, line in enumerate(lines) if OUTLINE_PATTERN.search(line)]
+    candidates = [*range(min(OUTLINE_HEAD_LINES, len(lines))), *matched]
+    picked = pick(
+        lines, candidates if matched else range(len(lines)), max_lines, max_chars
+    )
+    return {"matched": len(matched), "segments": to_segments(lines, picked)}
+
+
+def excerpt_errors(lines: list[str], max_lines: int, max_chars: int) -> dict:
+    """Final summary lines, then error lines from the end with ERROR_CONTEXT lines around them.
+
+    Logs end with what matters, e.g. pytest failures come after the install warnings.
+    """
+    matched = [i for i, line in enumerate(lines) if ERROR_PATTERN.search(line)]
+    candidates = list(range(max(len(lines) - SUMMARY_LINES, 0), len(lines)))
+    for i in reversed(matched):
+        candidates.append(i)
+        candidates.extend(range(max(i - ERROR_CONTEXT, 0), i))
+        candidates.extend(range(i + 1, min(i + ERROR_CONTEXT + 1, len(lines))))
+    picked = pick(lines, candidates, max_lines, max_chars)
+    return {"matched": len(matched), "segments": to_segments(lines, picked)}
+
+
+def excerpt_skeleton(value: dict | list, max_lines: int, max_chars: int):
+    return render(value, max_chars, "")
+
+
+TEXT_STRATEGIES = {
+    "head": excerpt_head,
+    "tail": excerpt_tail,
+    "head_tail": excerpt_head_tail,
+    "outline": excerpt_outline,
+    "errors": excerpt_errors,
+}
+JSON_STRATEGIES = {"skeleton": excerpt_skeleton}
+
+if TEXT_STRATEGY not in TEXT_STRATEGIES:
+    raise ValueError(
+        f"TVOFFLOAD_TEXT_STRATEGY must be one of {', '.join(TEXT_STRATEGIES)}"
+    )
+if JSON_STRATEGY not in JSON_STRATEGIES:
+    raise ValueError(
+        f"TVOFFLOAD_JSON_STRATEGY must be one of {', '.join(JSON_STRATEGIES)}"
+    )
+
+
+def json_matches(value, regex: re.Pattern, path: str = ""):
+    """(path, value, start) of keys or scalar values that match, in document order.
+
+    A matched key stands for its whole value, start is the char offset of a matched string.
+    """
+    if isinstance(value, dict):
+        for key, item in value.items():
+            item_path = child_path(path, key)
+            if regex.search(key):
+                yield item_path, item, 0
+            else:
+                yield from json_matches(item, regex, item_path)
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            yield from json_matches(item, regex, child_path(path, i))
+    elif isinstance(value, str):
+        if match := regex.search(value):
+            yield path, value, max(match.start() - GREP_VALUE_CHARS // 2, 0)
+    elif regex.search(to_json(value)):
+        yield path, value, 0
+
+
+def json_match(path: str, value, start: int) -> dict:
+    match = {"path": path, "value": render(value, GREP_VALUE_CHARS, path, start)}
+    if start:
+        match["start"] = start
+    return match
+
+
+def take_matches(matches) -> list[dict]:
+    """Leading matches within MAX_GREP_MATCHES and MAX_FETCH_CHARS, at least one"""
+    shown = []
+    size = 0
+    for match in matches:
+        size += len(to_json(match)) + 1
+        if len(shown) == MAX_GREP_MATCHES or (shown and size > MAX_FETCH_CHARS):
+            break
+        shown.append(match)
+    return shown
 
 
 class OutputStore:
@@ -222,9 +400,17 @@ class OutputStore:
         return self.items[ref][0]
 
 
-class OffloadExecutor:
-    def __init__(self, executor: TvcacheToolExecutor):
+class OffloadExecutor:  # tvcache offload
+    def __init__(
+        self,
+        executor: TvcacheToolExecutor,  # tvcache client
+        text_comment: str = TEXT_COMMENT,
+        json_comment: str = JSON_COMMENT,
+    ):
+        """The comments tell the model how to fetch, which depends on how fetch is exposed"""
         self.executor = executor
+        self.text_comment = text_comment
+        self.json_comment = json_comment
         self.store = OutputStore()
         # ref -> (task_id, path, digest of the output the model saw, is JSON)
         self.refs: dict[str, tuple[str, list[str], str, bool]] = {}
@@ -232,7 +418,9 @@ class OffloadExecutor:
 
     async def run_tool(self, history: list[ToolCall]) -> str:
         async with self.lock:
-            output = await self.executor.lookup_or_execute(history)
+            output = await self.executor.lookup_or_execute(
+                history
+            )  # communicate with either tool executor or tvcache server
         value = parse_json(output)
 
         if value is not None:
@@ -241,12 +429,9 @@ class OffloadExecutor:
             if len(compact) <= OFFLOAD_THRESHOLD_CHARS:
                 return compact
             ref = self.offload(history, output, value, True)
-            response = {
-                "ref": ref,
-                "excerpt": render(value, EXCERPT_CHARS, ""),
-                "comment": JSON_COMMENT,
-            }
-            return to_json({"tvoffload": response})
+            return self.excerpt_response(
+                ref, value, True, JSON_STRATEGY, EXCERPT_LINES, EXCERPT_CHARS
+            )
 
         lines = split_lines(output)
         # Directly return small content
@@ -257,22 +442,40 @@ class OffloadExecutor:
             return output
 
         ref = self.offload(history, output, lines, False)
-        excerpt = take_excerpt(lines)
+        return self.excerpt_response(
+            ref, lines, False, TEXT_STRATEGY, EXCERPT_LINES, EXCERPT_CHARS
+        )
+
+    def excerpt_response(
+        self,
+        ref: str,
+        content,
+        is_json: bool,
+        strategy: str,
+        max_lines: int,
+        max_chars: int,
+    ) -> str:
+        strategies = JSON_STRATEGIES if is_json else TEXT_STRATEGIES
+        excerpt = strategies[strategy](content, max_lines, max_chars)
+        budget = {"max_chars": max_chars}
+        if not is_json:
+            excerpt = {"total_lines": len(content), **excerpt}
+            budget = {"max_lines": max_lines, **budget}
 
         # Construct response
         response = {
             "ref": ref,
-            "excerpt": {
-                "total_lines": len(lines),
-                "line_start": 0,
-                "line_end": len(excerpt),
-                "content": "".join(excerpt),
-            },
-            "comment": TEXT_COMMENT,
+            "strategy": strategy,
+            "strategies": list(strategies),
+            "budget": budget,
+            "excerpt": excerpt,
+            "comment": self.json_comment if is_json else self.text_comment,
         }
         return to_json({"tvoffload": response})
 
-    def offload(self, history: list[ToolCall], output: str, content, is_json: bool) -> str:
+    def offload(
+        self, history: list[ToolCall], output: str, content, is_json: bool
+    ) -> str:
         ref = f"out-{len(self.refs) + 1}"
         self.refs[ref] = (
             self.executor.task_name,
@@ -305,7 +508,9 @@ class OffloadExecutor:
         if ref not in self.refs:
             return error_response(ref, "unknown ref")
         if self.refs[ref][3]:
-            return error_response(ref, "ref is JSON; use `fetch_json(ref, path, start)`")
+            return error_response(
+                ref, "ref is JSON; use `fetch_json(ref, path, start)`"
+            )
 
         try:
             start_line = int(start_line)
@@ -330,7 +535,7 @@ class OffloadExecutor:
                 "line_end": end,
                 "content": "".join(chunk),
             },
-            "comment": TEXT_COMMENT,
+            "comment": self.text_comment,
         }
         return to_json({"tvoffload": response})
 
@@ -361,7 +566,74 @@ class OffloadExecutor:
         if isinstance(node, (dict, list, str)):
             response["length"] = len(node)
         response["result"] = render(node, MAX_FETCH_CHARS, path, start)
-        response["comment"] = JSON_COMMENT
+        response["comment"] = self.json_comment
+        return to_json({"tvoffload": response})
+
+    async def excerpt(
+        self,
+        ref: str,
+        strategy: str,
+        max_lines: int | None = None,
+        max_chars: int | None = None,
+    ) -> str:
+        """Another excerpt of ref, the budget is chosen by the model and capped like fetch"""
+        if ref not in self.refs:
+            return error_response(ref, "unknown ref")
+        is_json = self.refs[ref][3]
+        strategies = JSON_STRATEGIES if is_json else TEXT_STRATEGIES
+        if strategy not in strategies:
+            return error_response(
+                ref, f"unknown strategy; use one of {', '.join(strategies)}"
+            )
+        try:
+            max_lines = EXCERPT_LINES if max_lines is None else int(max_lines)
+            max_chars = EXCERPT_CHARS if max_chars is None else int(max_chars)
+        except TypeError, ValueError:
+            return error_response(ref, "max_lines and max_chars must be integers")
+        max_lines = min(max(max_lines, 1), MAX_FETCH_LINES)
+        max_chars = min(max(max_chars, 1), MAX_FETCH_CHARS)
+
+        content = await self.load(ref)
+        if content is None:
+            return gone_response(ref)
+        return self.excerpt_response(
+            ref, content, is_json, strategy, max_lines, max_chars
+        )
+
+    async def grep(self, ref: str, pattern: str, start: int = 0) -> str:
+        if ref not in self.refs:
+            return error_response(ref, "unknown ref")
+        try:
+            regex = re.compile(pattern)
+        except (re.error, TypeError) as e:
+            return error_response(ref, f"invalid pattern: {e}")
+        try:
+            start = max(int(start), 0)
+        except TypeError, ValueError:
+            return error_response(ref, "start must be an integer")
+
+        content = await self.load(ref)
+        if content is None:
+            return gone_response(ref)
+        if self.refs[ref][3]:
+            matches = list(json_matches(content, regex))
+            shown = take_matches(json_match(*match) for match in matches[start:])
+        else:
+            matches = [i for i, line in enumerate(content) if regex.search(line)]
+            shown = take_matches(
+                {"line": i, "content": content[i]} for i in matches[start:]
+            )
+
+        # Construct response
+        response = {
+            "ref": ref,
+            "pattern": pattern,
+            "total_matches": len(matches),
+            "start": start,
+            "matches": shown,
+        }
+        if start + len(shown) < len(matches):
+            response["next_start"] = start + len(shown)
         return to_json({"tvoffload": response})
 
 

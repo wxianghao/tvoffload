@@ -68,7 +68,63 @@ FETCH_JSON_TOOL_INFO = {
         },
     },
 }
-FETCH_TOOLS = {"fetch", "fetch_json"}
+EXCERPT_TOOL_INFO = {
+    "type": "function",
+    "function": {
+        "name": "excerpt",
+        "description": "Show another excerpt of a tool output that was offloaded as a tvoffload ref.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "The ref in a tvoffload response, such as 'out-1'.",
+                },
+                "strategy": {
+                    "type": "string",
+                    "description": "One of the strategies listed in the tvoffload response, "
+                    "such as 'tail', 'outline' for code or 'errors' for logs.",
+                },
+                "max_lines": {
+                    "type": "integer",
+                    "description": "Most lines to show, default as in the tvoffload response budget.",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Most chars to show, default as in the tvoffload response budget.",
+                },
+            },
+            "required": ["ref", "strategy"],
+        },
+    },
+}
+GREP_TOOL_INFO = {
+    "type": "function",
+    "function": {
+        "name": "grep",
+        "description": "Search a tool output that was offloaded as a tvoffload ref by regex: "
+        "lines of a text output, keys and values of a JSON output.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "The ref in a tvoffload response, such as 'out-1'.",
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "A Python regular expression, such as '(?i)error'.",
+                },
+                "start": {
+                    "type": "integer",
+                    "description": "Skip this many matches, as given by next_start.",
+                },
+            },
+            "required": ["ref", "pattern"],
+        },
+    },
+}
+FETCH_TOOLS = {"fetch", "fetch_json", "excerpt", "grep"}
 TOOL_FIELDS = (
     "tool_calls",
     "offloaded",
@@ -176,7 +232,12 @@ class OffloadEnv(TrackedEnv):
         self.name = name
         self.host = host
         self.port = port
-        self.tools_info = env.tools_info + [FETCH_TOOL_INFO, FETCH_JSON_TOOL_INFO]
+        self.tools_info = env.tools_info + [
+            FETCH_TOOL_INFO,
+            FETCH_JSON_TOOL_INFO,
+            EXCERPT_TOOL_INFO,
+            GREP_TOOL_INFO,
+        ]
         self.sandbox_class = type("TauSandbox", (TauSandbox,), {"env": env})
         self.loop = asyncio.new_event_loop()
         self.executor: TvcacheToolExecutor | None = None

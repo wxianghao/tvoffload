@@ -27,7 +27,7 @@ local = threading.local()
 
 def reset() -> None:
     local.usage = {
-        role: {**dict.fromkeys(FIELDS, 0), "max_prompt_tokens": 0}
+        role: {**dict.fromkeys(FIELDS, 0), "max_prompt_tokens": 0, "per_call": []}
         for role in ("agent", "user")
     }
 
@@ -43,15 +43,19 @@ def record(role: str, res) -> None:
     usage = res.usage
     prompt_details = usage.prompt_tokens_details
     completion_details = usage.completion_tokens_details
+    call = {
+        "prompt_tokens": usage.prompt_tokens or 0,
+        "cached_tokens": (prompt_details and prompt_details.cached_tokens) or 0,
+        "completion_tokens": usage.completion_tokens or 0,
+        "reasoning_tokens": (completion_details and completion_details.reasoning_tokens) or 0,
+        "cost": res._hidden_params.get("response_cost") or 0,
+    }
     counts["calls"] += 1
-    counts["prompt_tokens"] += usage.prompt_tokens or 0
-    counts["max_prompt_tokens"] = max(counts["max_prompt_tokens"], usage.prompt_tokens or 0)
-    counts["cached_tokens"] += (prompt_details and prompt_details.cached_tokens) or 0
-    counts["completion_tokens"] += usage.completion_tokens or 0
-    counts["reasoning_tokens"] += (
-        completion_details and completion_details.reasoning_tokens
-    ) or 0
-    counts["cost"] += res._hidden_params.get("response_cost") or 0
+    for field, value in call.items():
+        counts[field] += value
+    counts["max_prompt_tokens"] = max(counts["max_prompt_tokens"], call["prompt_tokens"])
+    # Each call in order, for per-step curves
+    counts["per_call"].append(call)
 
 
 def counted(completion, role: str):

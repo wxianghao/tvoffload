@@ -22,3 +22,8 @@ bench = [
     "tau-bench @ git+https://github.com/sierra-research/tau-bench.git@59a200c6d575d595120f1cb70fea53cef0632f6b",
     "litellm[mcp]",
 ]
+swe = [
+    "swebench @ git+https://github.com/SWE-bench/SWE-bench.git@02e7a74ffd0b707aab73d203fe87bdc7c76afc8e",
+    "mini-swe-agent==2.4.6",
+    "litellm[mcp]",
+]

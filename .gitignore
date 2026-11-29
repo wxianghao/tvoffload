@@ -1,3 +1,5 @@
+.DS_Store
+
 # Python-generated files
 __pycache__/
 *.py[oc]
@@ -15,3 +17,6 @@ tau-bench/
 
 # tau-bench run results
 benchmarks/tau_bench/results/
+
+# SWE-bench run outputs and evaluation logs
+benchmarks/swe_bench/results/
