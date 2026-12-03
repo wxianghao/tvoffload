@@ -20,3 +20,7 @@ benchmarks/tau_bench/results/
 
 # SWE-bench run outputs and evaluation logs
 benchmarks/swe_bench/results/
+
+# LOCA-bench clone made by setup.sh, and run outputs
+benchmarks/loca_bench/LOCA-bench/
+benchmarks/loca_bench/results/
