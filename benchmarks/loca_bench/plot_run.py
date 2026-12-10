@@ -51,8 +51,9 @@ LINES = {
 
 
 def load_run(state: Path) -> dict:
-    """Cost of each agent call, the first call whose prompt holds an excerpt, and the
-    calls that issued a fetch or a tool call whose output was compressed"""
+    """Cost and prompt tokens of each agent call, the first call whose prompt holds an
+    excerpt, and the calls that issued a fetch or a tool call whose output was offloaded
+    or compressed"""
     stats = json.loads((state / "tvoffload_stats.json").read_text())
     messages = json.loads((state / "trajectory.json").read_text())["conversation"][
         "full_messages_history"
@@ -61,8 +62,7 @@ def load_run(state: Path) -> dict:
     calls = 0
     tool_calls = 0
     issuer = {}  # tool call id -> agent call that issued it
-    first = None
-    fetches, compressed = set(), set()
+    excerpts, fetches, compressed = set(), set(), set()
     for message in messages:
         if message["role"] == "assistant":
             calls += 1
@@ -75,9 +75,8 @@ def load_run(state: Path) -> dict:
                     compressed.add(calls)
         elif message["role"] == "tool":
             content = message["content"]
-            if first is None and content.startswith(EXCERPT_PREFIX):
-                # The excerpt answers a tool call of call `calls`, the next call reads it
-                first = calls + 1
+            if content.startswith(EXCERPT_PREFIX):
+                excerpts.add(issuer.get(message.get("tool_call_id"), calls))
             if recorded is None and len(COMPRESSED_JSON.findall(content)) >= 5:
                 compressed.add(issuer.get(message.get("tool_call_id"), calls))
     if recorded is None and stats["mode"] == "compressed":
@@ -86,9 +85,13 @@ def load_run(state: Path) -> dict:
             f"{stats['tools']['compressed']} by their dropped JSON keys",
             file=sys.stderr,
         )
+    per_call = stats["usage"]["per_call"]
     return {
-        "costs": [c["cost"] for c in stats["usage"]["per_call"]],
-        "first_offload": first,
+        "costs": [c["cost"] for c in per_call],
+        "prompts": [c["prompt_tokens"] for c in per_call],
+        # The next call after the first offload reads the excerpt
+        "first_offload": min(excerpts) + 1 if excerpts else None,
+        "excerpts": sorted(excerpts),
         "offload": sorted(fetches),
         "compressed": sorted(compressed),
     }
