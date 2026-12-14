@@ -32,7 +32,7 @@ The excerpt keeps the upper levels of a JSON output and cuts the deeper ones. Ea
 
 From the repository root:
 ```bash
-uv pip install -e .
+uv sync
 ```
 
 TVOffload needs a running [TVCache server](https://github.com/abhivijay96/tvcache-rust), which listens on port 7878:
@@ -70,7 +70,7 @@ part = await offload.fetch(ref="out-1", path="/emails", pattern="PhD")
 
 To run [LOCA-bench](https://github.com/hkust-nlp/LOCA-bench) with TVOffload:
 ```bash
-benchmarks/loca_bench/setup.sh  # once
+benchmarks/loca_bench/setup.sh  # once; needs Docker and Node.js
 export DEEPSEEK_API_KEY=...
 MODE=offload CONFIG=final_128k_set_config.json benchmarks/loca_bench/run_deepseek.sh
 ```
