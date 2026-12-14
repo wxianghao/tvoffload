@@ -17,14 +17,15 @@ TVOffload keeps long outputs of tool calls in the tool-value cache and gets them
 
 TVOffload builds on the [TVCache](https://github.com/abhivijay96/tvcache-rust) client ([tvclient](https://github.com/abhivijay96/tvclient)), which caches the outputs of previously executed tool calls. Rather than feeding the full output of a tool call into the agent, TVOffload returns an excerpt of the output and provides a fetch interface for retrieving further details.
 
-![TVOffload architecture](images/architecture.png)
+<p align="center">
+  <img src="images/architecture.png" alt="TVOffload architecture" width="32%">
+  <img src="images/excerpt_fetch.png" alt="Excerpt and fetch on an MCP tool output" width="66%">
+</p>
 
 1. **Call**: Tool calls go through TVOffload to the TVCache client.
 2. **Cache**: TVCache returns the stored output on a hit, and runs the tool in the sandbox on a miss.
 3. **Excerpt**: An output longer than the threshold is replaced by a short excerpt and a ref. The full output stays in TVCache.
 4. **Fetch**: The agent reads more of the full output by its ref. If the local copy is gone, TVOffload refetches it from the TVCache server.
-
-![Excerpt and fetch on an MCP tool output](images/excerpt_fetch.png)
 
 The excerpt keeps the upper levels of a JSON output and cuts the deeper ones. Each omitted part is marked with the `path` and `start` that fetch it. A text output is read as an array of lines.
 
