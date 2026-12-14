@@ -12,15 +12,6 @@ wheels/
 .venv
 uv.lock
 
-# Local clone for reading only, installed via the bench group
-tau-bench/
-
-# tau-bench run results
-benchmarks/tau_bench/results/
-
-# SWE-bench run outputs and evaluation logs
-benchmarks/swe_bench/results/
-
 # LOCA-bench clone made by setup.sh, and run outputs
 benchmarks/loca_bench/LOCA-bench/
 benchmarks/loca_bench/results/

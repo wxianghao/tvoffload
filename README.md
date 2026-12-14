@@ -66,12 +66,13 @@ part = await offload.fetch(ref="out-1", path="/emails", pattern="PhD")
 
 `tvoffload.OffloadExecutor` does the same for plain text tool outputs.
 
-### Benchmarks
+### LOCA-bench
 
-| Benchmark | Run |
-|---|---|
-| [LOCA-bench](https://github.com/hkust-nlp/LOCA-bench) | `benchmarks/loca_bench/setup.sh` once, then `MODE=offload CONFIG=final_128k_set_config.json benchmarks/loca_bench/run_deepseek.sh` |
-| τ-bench | `MODE=offload benchmarks/tau_bench/run_deepseek.sh` |
-| SWE-bench | `MODE=offload benchmarks/swe_bench/run_deepseek.sh`, then `benchmarks/swe_bench/evaluate.sh` |
+To run [LOCA-bench](https://github.com/hkust-nlp/LOCA-bench) with TVOffload:
+```bash
+benchmarks/loca_bench/setup.sh  # once
+export DEEPSEEK_API_KEY=...
+MODE=offload CONFIG=final_128k_set_config.json benchmarks/loca_bench/run_deepseek.sh
+```
 
-All of them need `DEEPSEEK_API_KEY` to be set. `MODE=baseline` runs without TVOffload. LOCA-bench also has `MODE=compressed`, which compresses long outputs with LLMLingua-2 instead.
+`MODE=baseline` runs without TVOffload, and `MODE=compressed` compresses long outputs with LLMLingua-2 instead.
